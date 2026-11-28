@@ -1,0 +1,41 @@
+
+# Environment variables and secrets
+.env
+.env.*
+!.env.example
+
+# Python virtual environments
+venv/
+.venv/
+
+# Python cache
+__pycache__/
+*.py[cod]
+*.pyo
+
+# Pytest cache
+.pytest_cache/
+
+# Node dependencies
+node_modules/
+
+# Frontend build output
+dist/
+
+# Editor and OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Research memory database
+research_memory.db
+*.db
+*.sqlite
+*.sqlite3
+
+# Logs and generated report artifacts
+run_output.txt
+research_report.md
+app/first_graph.py
+tests/test_sarvam_direct.py

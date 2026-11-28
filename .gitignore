@@ -1,0 +1,37 @@
+# Environment variables and secrets
+.env
+.env.*
+.env.local
+.env.*.local
+!.env.example
+
+# Python virtual environments & cache
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+
+# Node dependencies & build output
+node_modules/
+dist/
+
+# SQLite database binaries
+*.db
+*.sqlite
+*.sqlite3
+research_memory.db
+
+# Archives & Temporary artifacts
+*.zip
+run_output.txt
+research_report.md
+first_graph.py
+test_sarvam_direct.py
+
+# OS and IDE files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
