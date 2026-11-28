@@ -14,6 +14,8 @@ import {
   Database,
   Globe2,
   Layers3,
+  KeyRound,
+  Lock,
 } from 'lucide-react'
 import AppShell from '../components/AppShell'
 
@@ -184,6 +186,8 @@ export function SavedReportsPage() {
   )
 }
 
+const ADMIN_STORAGE_KEY = 'researchai_admin_key'
+
 export function ResearchMemoryPage() {
   const [memory, setMemory] = useState({
     summary: {
@@ -199,10 +203,25 @@ export function ResearchMemoryPage() {
   const [selectedSession, setSelectedSession] = useState('')
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
+  const [showAuthModal, setShowAuthModal] = useState(false)
+  const [adminKeyInput, setAdminKeyInput] = useState('')
+  const [authError, setAuthError] = useState('')
+  const [isAuthenticating, setIsAuthenticating] = useState(false)
+  const [isAuthenticated, setIsAuthenticated] = useState(false)
 
-  async function loadMemory(searchTerm = search, sessionId = selectedSession) {
-    setLoading(true)
+  async function loadMemory(searchTerm = search, sessionId = selectedSession, overrideKey = null) {
     setError('')
+
+    const keyToUse = overrideKey !== null ? overrideKey : sessionStorage.getItem(ADMIN_STORAGE_KEY)
+
+    if (!keyToUse) {
+      setLoading(false)
+      setShowAuthModal(true)
+      setIsAuthenticated(false)
+      return
+    }
+
+    setLoading(true)
 
     try {
       const params = new URLSearchParams()
@@ -212,8 +231,22 @@ export function ResearchMemoryPage() {
       params.set('limit', '200')
 
       const response = await fetch(
-        `${API_BASE_URL}/api/memory?${params.toString()}`
+        `${API_BASE_URL}/api/memory?${params.toString()}`,
+        {
+          headers: {
+            'X-API-Key': keyToUse,
+          },
+        }
       )
+
+      if (response.status === 401) {
+        sessionStorage.removeItem(ADMIN_STORAGE_KEY)
+        setIsAuthenticated(false)
+        setShowAuthModal(true)
+        setAuthError('Unauthorized: Invalid or expired Admin API Key.')
+        setError('Admin authentication required to access research memory.')
+        return
+      }
 
       if (!response.ok) {
         let message = `Memory API returned HTTP ${response.status}`
@@ -244,6 +277,9 @@ export function ResearchMemoryPage() {
         sessions: data.sessions || [],
         findings: data.findings || [],
       })
+      setIsAuthenticated(true)
+      setShowAuthModal(false)
+      setAuthError('')
     } catch (requestError) {
       setError(
         requestError.message ||
@@ -272,6 +308,39 @@ export function ResearchMemoryPage() {
     loadMemory(search, value)
   }
 
+  const handleAuthSubmit = async (event) => {
+    if (event) event.preventDefault()
+    const trimmed = adminKeyInput.trim()
+
+    if (!trimmed) {
+      setAuthError('Please enter your Admin API Key.')
+      return
+    }
+
+    setIsAuthenticating(true)
+    setAuthError('')
+    sessionStorage.setItem(ADMIN_STORAGE_KEY, trimmed)
+    await loadMemory(search, selectedSession, trimmed)
+    setIsAuthenticating(false)
+  }
+
+  const handleLockSession = () => {
+    sessionStorage.removeItem(ADMIN_STORAGE_KEY)
+    setAdminKeyInput('')
+    setIsAuthenticated(false)
+    setShowAuthModal(true)
+    setMemory({
+      summary: {
+        total_findings: 0,
+        total_sessions: 0,
+        pages_read: 0,
+        search_snippets: 0,
+      },
+      sessions: [],
+      findings: [],
+    })
+  }
+
   const summary = memory.summary
 
   return (
@@ -285,7 +354,7 @@ export function ResearchMemoryPage() {
           <div>
             <p className="eyebrow">PERSONAL CONTEXT</p>
             <h1>Research memory</h1>
-            <p>Browse findings retained in your local SQLite database.</p>
+            <p>Browse findings securely retained in your persistent SQLite memory store.</p>
           </div>
         </div>
 
@@ -382,6 +451,23 @@ export function ResearchMemoryPage() {
             <RefreshCw size={14} />
             Refresh
           </button>
+
+          {isAuthenticated && (
+            <button
+              type="button"
+              className="secondary-button"
+              onClick={handleLockSession}
+              title="Lock memory session"
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: '7px',
+              }}
+            >
+              <Lock size={14} />
+              Lock
+            </button>
+          )}
         </div>
 
         {error && (
@@ -395,15 +481,31 @@ export function ResearchMemoryPage() {
               margin: '16px 0',
               border: '1px solid rgba(220, 70, 70, 0.35)',
               borderRadius: '10px',
+              background: 'rgba(220, 70, 70, 0.08)',
             }}
           >
-            <AlertCircle size={17} />
-            <div>
+            <AlertCircle size={17} style={{ color: '#ff6b6b', flexShrink: 0, marginTop: '2px' }} />
+            <div style={{ flex: 1 }}>
               <strong>Could not load research memory</strong>
               <p style={{ margin: '5px 0 0' }}>{error}</p>
-              <p style={{ margin: '5px 0 0', opacity: 0.75 }}>
-                Make sure the FastAPI backend is running on port 8000.
-              </p>
+              {!isAuthenticated && (
+                <button
+                  type="button"
+                  className="primary-button"
+                  onClick={() => setShowAuthModal(true)}
+                  style={{
+                    marginTop: '10px',
+                    height: '30px',
+                    fontSize: '11px',
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: '6px',
+                  }}
+                >
+                  <KeyRound size={13} />
+                  Enter Admin Key
+                </button>
+              )}
             </div>
           </div>
         )}
@@ -501,6 +603,183 @@ export function ResearchMemoryPage() {
                 ? 'Resolve the backend connection issue and refresh this page.'
                 : 'Your SQLite database does not contain findings matching these filters yet.'}
             </p>
+          </div>
+        )}
+
+        {showAuthModal && (
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="admin-modal-title"
+            style={{
+              position: 'fixed',
+              inset: 0,
+              background: 'rgba(0, 0, 0, 0.78)',
+              backdropFilter: 'blur(5px)',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              zIndex: 9999,
+              padding: '16px',
+            }}
+          >
+            <div
+              style={{
+                background: '#121721',
+                border: '1px solid rgba(255, 255, 255, 0.12)',
+                borderRadius: '12px',
+                padding: '28px',
+                maxWidth: '440px',
+                width: '100%',
+                boxShadow: '0 24px 48px rgba(0, 0, 0, 0.7)',
+                color: '#e1e5ec',
+              }}
+            >
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: '10px',
+                  marginBottom: '8px',
+                }}
+              >
+                <div
+                  style={{
+                    width: '36px',
+                    height: '36px',
+                    borderRadius: '8px',
+                    background: 'rgba(140, 179, 255, 0.12)',
+                    display: 'grid',
+                    placeItems: 'center',
+                    color: '#8cb3ff',
+                  }}
+                >
+                  <KeyRound size={18} />
+                </div>
+                <h2
+                  id="admin-modal-title"
+                  style={{ fontSize: '1.25rem', margin: 0, fontWeight: 600 }}
+                >
+                  Admin Authentication
+                </h2>
+              </div>
+
+              <p
+                style={{
+                  fontSize: '0.88rem',
+                  color: '#9ba2ad',
+                  lineHeight: 1.5,
+                  margin: '8px 0 20px',
+                }}
+              >
+                Research memory contains private findings and session history.
+                Please enter your{' '}
+                <code
+                  style={{
+                    background: '#1c2432',
+                    padding: '2px 5px',
+                    borderRadius: '4px',
+                    color: '#c4d8ff',
+                  }}
+                >
+                  ADMIN_API_KEY
+                </code>{' '}
+                to access this dashboard.
+              </p>
+
+              <form onSubmit={handleAuthSubmit}>
+                <div style={{ marginBottom: '16px' }}>
+                  <label
+                    htmlFor="admin-key-input"
+                    style={{
+                      display: 'block',
+                      fontSize: '0.8rem',
+                      fontWeight: 500,
+                      color: '#c5cdd8',
+                      marginBottom: '6px',
+                    }}
+                  >
+                    Admin API Key
+                  </label>
+                  <input
+                    id="admin-key-input"
+                    type="password"
+                    autoFocus
+                    placeholder="Enter Admin API Key"
+                    value={adminKeyInput}
+                    onChange={(e) => setAdminKeyInput(e.target.value)}
+                    disabled={isAuthenticating}
+                    style={{
+                      width: '100%',
+                      padding: '10px 12px',
+                      borderRadius: '7px',
+                      border: authError
+                        ? '1px solid #ff6b6b'
+                        : '1px solid #2d3748',
+                      background: '#181f2b',
+                      color: '#ffffff',
+                      fontSize: '0.9rem',
+                      outline: 'none',
+                      boxSizing: 'border-box',
+                    }}
+                  />
+                </div>
+
+                {authError && (
+                  <div
+                    role="alert"
+                    style={{
+                      padding: '10px 12px',
+                      marginBottom: '16px',
+                      borderRadius: '6px',
+                      background: 'rgba(220, 70, 70, 0.15)',
+                      border: '1px solid rgba(220, 70, 70, 0.35)',
+                      color: '#ff8a8a',
+                      fontSize: '0.82rem',
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: '8px',
+                    }}
+                  >
+                    <AlertCircle size={15} style={{ flexShrink: 0 }} />
+                    <span>{authError}</span>
+                  </div>
+                )}
+
+                <div
+                  style={{
+                    display: 'flex',
+                    gap: '10px',
+                    justifyContent: 'flex-end',
+                    marginTop: '20px',
+                  }}
+                >
+                  <button
+                    type="submit"
+                    className="primary-button"
+                    disabled={isAuthenticating}
+                    style={{
+                      width: '100%',
+                      height: '38px',
+                      justifyContent: 'center',
+                      cursor: isAuthenticating ? 'wait' : 'pointer',
+                    }}
+                  >
+                    {isAuthenticating ? (
+                      <>
+                        <RefreshCw
+                          size={14}
+                          style={{ animation: 'spin 1s linear infinite' }}
+                        />
+                        Verifying...
+                      </>
+                    ) : (
+                      'Unlock Memory Dashboard'
+                    )}
+                  </button>
+                </div>
+              </form>
+            </div>
           </div>
         )}
       </div>
