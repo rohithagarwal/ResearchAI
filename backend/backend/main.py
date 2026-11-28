@@ -1,9 +1,14 @@
 import os
+import time
 import sqlite3
+import ipaddress
 from uuid import uuid4
+from collections import defaultdict
+from threading import Lock
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request, Security, Depends
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.security.api_key import APIKeyHeader
 from pydantic import BaseModel, Field, field_validator
 
 from app.research_graph import research_graph, initial_state
@@ -19,6 +24,112 @@ app = FastAPI(
     description="API for the autonomous LangGraph Research Agent",
     version="1.1.0"
 )
+
+
+# ==========================================
+# 2. SECURITY & RATE LIMITING CONFIGURATION
+# ==========================================
+
+# A. Admin API Key Authentication for Private Endpoints
+api_key_header = APIKeyHeader(name="X-API-Key", auto_error=False)
+
+def verify_admin_key(api_key: str = Security(api_key_header)):
+    """
+    Enforces secret API key authentication on private endpoints.
+    Protects stored research memory from unauthenticated public access.
+    """
+    admin_key = os.getenv("ADMIN_API_KEY", "").strip()
+    if not admin_key:
+        raise HTTPException(
+            status_code=401,
+            detail="Unauthorized: Admin access is not configured on this server."
+        )
+    if not api_key or api_key.strip() != admin_key:
+        raise HTTPException(
+            status_code=401,
+            detail="Unauthorized: Invalid or missing X-API-Key header."
+        )
+    return True
+
+
+# B. In-Memory Sliding-Window Rate Limiter for Metered Endpoints
+#
+# NOTE ON RATE LIMITING ARCHITECTURE (DEMO SAFEGUARD vs PRODUCTION):
+# This in-memory sliding-window limiter is a lightweight demonstration safeguard
+# designed to protect free-tier LLM/search API quotas against accidental query bursts
+# on a single-instance deployment (e.g. Render free tier).
+# Because counters are stored in process memory:
+#   - State is ephemeral and resets if the service restarts or re-deploys.
+#   - It does not share state across multiple worker processes or horizontal replicas.
+# For distributed multi-instance production environments, this should be upgraded
+# to an external shared datastore (such as Redis with a token bucket / sliding window
+# algorithm) or enforced at an edge API gateway (e.g., Cloudflare Rate Limiting).
+
+RATE_LIMIT_WINDOW_SECONDS = 600  # 10 minutes
+MAX_RESEARCH_PER_WINDOW = 5       # Max 5 queries per client per window
+
+_rate_limit_lock = Lock()
+_client_requests = defaultdict(list)
+
+def get_client_ip(request: Request) -> str:
+    """
+    Extracts the client IP address safely, mitigating blind header spoofing.
+    
+    Security & Anti-Spoofing:
+    When running behind reverse proxies (e.g., Render, Cloudflare), incoming requests
+    may carry an 'X-Forwarded-For' header. Because untrusted clients can inject arbitrary
+    spoofed headers (e.g. 'X-Forwarded-For: 1.1.1.1'), trusting the leftmost IP is insecure.
+    Standard reverse proxies append the connecting peer's IP to the end of the chain.
+    We parse the IPs from right-to-left, validating each candidate via `ipaddress.ip_address`.
+    If no valid IP is found in the header, or if the header is absent, we fall back to
+    `request.client.host`.
+    """
+    forwarded = request.headers.get("X-Forwarded-For")
+    if forwarded:
+        candidates = [p.strip() for p in forwarded.split(",") if p.strip()]
+        # Traverse right-to-left: the last entry was appended by the immediate edge proxy
+        for candidate in reversed(candidates):
+            try:
+                ip_obj = ipaddress.ip_address(candidate)
+                return str(ip_obj)
+            except ValueError:
+                continue
+
+    if request.client and request.client.host:
+        try:
+            return str(ipaddress.ip_address(request.client.host))
+        except ValueError:
+            pass
+
+    return "127.0.0.1"
+
+def check_research_rate_limit(request: Request):
+    """
+    Guards the research execution endpoint against quota exhaustion and abuse.
+    Enforces a sliding window per client IP.
+    """
+    client_ip = get_client_ip(request)
+    now = time.time()
+
+    with _rate_limit_lock:
+        timestamps = [
+            t for t in _client_requests[client_ip]
+            if now - t < RATE_LIMIT_WINDOW_SECONDS
+        ]
+
+        if len(timestamps) >= MAX_RESEARCH_PER_WINDOW:
+            retry_after = int(RATE_LIMIT_WINDOW_SECONDS - (now - timestamps[0])) + 1
+            raise HTTPException(
+                status_code=429,
+                detail=(
+                    f"Rate limit exceeded. A maximum of {MAX_RESEARCH_PER_WINDOW} "
+                    f"research queries are allowed per 10 minutes. "
+                    f"Please wait {retry_after} seconds before trying again."
+                )
+            )
+
+        timestamps.append(now)
+        _client_requests[client_ip] = timestamps
 
 
 # ==========================================
@@ -101,7 +212,10 @@ def home():
 # ==========================================
 
 @app.post("/api/research")
-def start_research(request: ResearchRequest):
+def start_research(request: ResearchRequest, req: Request):
+
+    # Enforce client rate limiting to guard paid/limited model quotas
+    check_research_rate_limit(req)
 
     query = request.query.strip()
 
@@ -190,7 +304,8 @@ def start_research(request: ResearchRequest):
 def get_memory_dashboard(
     search: str = Query(default="", max_length=500),
     session_id: str = Query(default="", max_length=100),
-    limit: int = Query(default=200, ge=1, le=500)
+    limit: int = Query(default=200, ge=1, le=500),
+    authorized: bool = Depends(verify_admin_key)
 ):
     """
     Read-only dashboard endpoint for SQLite research memory.
