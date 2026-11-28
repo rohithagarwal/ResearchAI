@@ -1,4 +1,5 @@
 
+import os
 import re
 import sqlite3
 from pathlib import Path
@@ -14,6 +15,9 @@ DATABASE_NAME = "research_memory.db"
 DATABASE_PATH = Path(__file__).resolve().parent.parent / DATABASE_NAME
 DEFAULT_SESSION_ID = "default"
 
+TURSO_DATABASE_URL = os.getenv("TURSO_DATABASE_URL", "").strip()
+TURSO_AUTH_TOKEN = os.getenv("TURSO_AUTH_TOKEN", "").strip()
+
 STOP_WORDS = {
     "the", "and", "for", "with", "from", "that", "this",
     "what", "when", "where", "which", "who", "how",
@@ -27,28 +31,135 @@ STOP_WORDS = {
 
 
 # ==================================================
+# LIBSQL TURSO COMPATIBILITY WRAPPERS
+# ==================================================
+
+class LibsqlRow(dict):
+    """
+    Mapping row supporting both key-based access (row['col'])
+    and tuple index access (row[0]) for full sqlite3.Row compatibility.
+    """
+    def __init__(self, cols, values):
+        super().__init__(zip(cols, values))
+        self._values = tuple(values)
+
+    def __getitem__(self, item):
+        if isinstance(item, (int, slice)):
+            return self._values[item]
+        return super().__getitem__(item)
+
+
+class LibsqlCursorWrapper:
+    """Wraps libsql cursor to return LibsqlRow instances from fetchone and fetchall."""
+    def __init__(self, cursor):
+        self._cursor = cursor
+
+    def execute(self, sql, params=()):
+        return self._cursor.execute(sql, params)
+
+    def executemany(self, sql, seq_of_params):
+        return self._cursor.executemany(sql, seq_of_params)
+
+    def executescript(self, sql):
+        return self._cursor.executescript(sql)
+
+    def fetchone(self):
+        row = self._cursor.fetchone()
+        if row is None:
+            return None
+        cols = [d[0] for d in self._cursor.description]
+        return LibsqlRow(cols, row)
+
+    def fetchall(self):
+        rows = self._cursor.fetchall()
+        if not rows:
+            return []
+        cols = [d[0] for d in self._cursor.description]
+        return [LibsqlRow(cols, r) for r in rows]
+
+    def __iter__(self):
+        return iter(self.fetchall())
+
+    def __getattr__(self, name):
+        return getattr(self._cursor, name)
+
+
+class LibsqlConnectionWrapper:
+    """Wraps libsql connection to support cursor wrapping and context management."""
+    def __init__(self, connection):
+        self._conn = connection
+
+    def cursor(self):
+        return LibsqlCursorWrapper(self._conn.cursor())
+
+    def execute(self, sql, params=()):
+        cur = self.cursor()
+        cur.execute(sql, params)
+        return cur
+
+    def commit(self):
+        self._conn.commit()
+
+    def rollback(self):
+        self._conn.rollback()
+
+    def close(self):
+        self._conn.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        if exc_type is not None:
+            self.rollback()
+        else:
+            self.commit()
+        self.close()
+
+    def __getattr__(self, name):
+        return getattr(self._conn, name)
+
+
+# ==================================================
 # 1. DATABASE CONNECTION
 # ==================================================
 
 @contextmanager
 def get_connection():
-    connection = sqlite3.connect(
-        str(DATABASE_PATH),
-        timeout=10
-    )
+    """
+    Connects to Turso cloud database if TURSO_DATABASE_URL and TURSO_AUTH_TOKEN
+    are present in the environment; otherwise seamlessly falls back to the
+    local SQLite database file (DATABASE_PATH).
+    """
+    turso_url = os.getenv("TURSO_DATABASE_URL", "").strip()
+    turso_token = os.getenv("TURSO_AUTH_TOKEN", "").strip()
 
-    connection.row_factory = sqlite3.Row
-
-    try:
-        yield connection
-        connection.commit()
-
-    except Exception:
-        connection.rollback()
-        raise
-
-    finally:
-        connection.close()
+    if turso_url and turso_token:
+        import libsql
+        raw_conn = libsql.connect(database=turso_url, auth_token=turso_token)
+        wrapped_conn = LibsqlConnectionWrapper(raw_conn)
+        try:
+            yield wrapped_conn
+            wrapped_conn.commit()
+        except Exception:
+            wrapped_conn.rollback()
+            raise
+        finally:
+            wrapped_conn.close()
+    else:
+        connection = sqlite3.connect(
+            str(DATABASE_PATH),
+            timeout=10
+        )
+        connection.row_factory = sqlite3.Row
+        try:
+            yield connection
+            connection.commit()
+        except Exception:
+            connection.rollback()
+            raise
+        finally:
+            connection.close()
 
 
 # ==================================================

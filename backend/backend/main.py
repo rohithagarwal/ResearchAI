@@ -7,7 +7,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field, field_validator
 
 from app.research_graph import research_graph, initial_state
-from app.memory_tool import DATABASE_PATH
+from app.memory_tool import DATABASE_PATH, get_connection
 
 
 # ==========================================
@@ -200,7 +200,8 @@ def get_memory_dashboard(
     """
 
     try:
-        if not DATABASE_PATH.exists():
+        has_turso = bool(os.getenv("TURSO_DATABASE_URL") and os.getenv("TURSO_AUTH_TOKEN"))
+        if not DATABASE_PATH.exists() and not has_turso:
             return {
                 "status": "success",
                 "summary": {
@@ -216,8 +217,7 @@ def get_memory_dashboard(
         search_term = search.strip()
         selected_session = session_id.strip()
 
-        with sqlite3.connect(str(DATABASE_PATH), timeout=10) as connection:
-            connection.row_factory = sqlite3.Row
+        with get_connection() as connection:
             cursor = connection.cursor()
 
             cursor.execute("""
